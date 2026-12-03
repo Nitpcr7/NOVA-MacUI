@@ -1,0 +1,1835 @@
+--[[
+  NOVA UI v2 - MacLib-style window, standalone, for Delta (phones)
+  - No HTTP, no asset ids: works offline
+  - Visual demo only: nothing here touches the game
+  - Fits the real screen, scrolls with touch, adapts when you rotate the phone
+  - If the UI fails to start, a red error message pops up on screen
+  - COPY CHECK: the very last line of this file must be:  -- END OF SCRIPT
+]]
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local StarterGui = game:GetService("StarterGui")
+
+local GUI_NAME = "NOVA_MacUI"
+local VERSION = "v2"
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local WHITE = Color3.fromRGB(255, 255, 255)
+local CARD = Color3.fromRGB(25, 25, 27)
+local OFF_TRACK = Color3.fromRGB(62, 62, 66)
+local RED = Color3.fromRGB(250, 93, 86)
+local YELLOW = Color3.fromRGB(252, 190, 57)
+local GREEN = Color3.fromRGB(119, 174, 94)
+local BORDER = Enum.ApplyStrokeMode.Border
+
+local THEMES = {
+	Dark = { Color3.fromRGB(22, 22, 24), Color3.fromRGB(13, 13, 14) },
+	Darker = { Color3.fromRGB(11, 11, 12), Color3.fromRGB(5, 5, 6) },
+	Midnight = { Color3.fromRGB(18, 23, 38), Color3.fromRGB(8, 11, 20) },
+}
+
+local ACCENTS = {
+	Mint = Color3.fromRGB(88, 232, 172),
+	Sky = Color3.fromRGB(96, 165, 250),
+	Violet = Color3.fromRGB(167, 139, 250),
+	Amber = Color3.fromRGB(251, 191, 36),
+	Classic = Color3.fromRGB(235, 235, 235),
+}
+
+local function report(stage, err)
+	local msg = stage .. ": " .. tostring(err)
+	warn("[NOVA] " .. msg)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {
+			Title = "NOVA error",
+			Text = string.sub(msg, 1, 190),
+			Duration = 20,
+		})
+	end)
+end
+
+local function parentCandidates()
+	local found = {}
+	local ok1, hui = pcall(function()
+		return gethui()
+	end)
+	if ok1 and typeof(hui) == "Instance" then
+		found[#found + 1] = hui
+	end
+	local ok2, core = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if ok2 and typeof(core) == "Instance" then
+		found[#found + 1] = core
+	end
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		found[#found + 1] = pg
+	end
+	return found
+end
+
+local function mount(gui)
+	for _, parent in ipairs(parentCandidates()) do
+		local ok = pcall(function()
+			gui.Parent = parent
+		end)
+		if ok and gui.Parent == parent then
+			return true
+		end
+	end
+	return false
+end
+
+-- remove an older copy of this UI (v1 or v2)
+pcall(function()
+	if type(_G.NOVA_MAC_CLEANUP) == "function" then
+		_G.NOVA_MAC_CLEANUP()
+	end
+end)
+for _, parent in ipairs(parentCandidates()) do
+	pcall(function()
+		local old = parent:FindFirstChild(GUI_NAME)
+		while old do
+			old:Destroy()
+			old = parent:FindFirstChild(GUI_NAME)
+		end
+	end)
+end
+
+---------------------------------------------------------------- helpers
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function corner(parent, r)
+	return mk("UICorner", { CornerRadius = UDim.new(0, r) }, parent)
+end
+
+local function stroke(parent, transparency, thickness)
+	return mk("UIStroke", {
+		Color = WHITE,
+		Transparency = transparency,
+		Thickness = thickness or 1,
+		ApplyStrokeMode = BORDER,
+	}, parent)
+end
+
+local function pad(parent, t, b, l, r)
+	return mk("UIPadding", {
+		PaddingTop = UDim.new(0, t),
+		PaddingBottom = UDim.new(0, b),
+		PaddingLeft = UDim.new(0, l),
+		PaddingRight = UDim.new(0, r),
+	}, parent)
+end
+
+local function list(parent, gap)
+	return mk("UIListLayout", {
+		Padding = UDim.new(0, gap),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, parent)
+end
+
+local function label(props, parent)
+	local p = {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = WHITE,
+		TextTransparency = 0.5,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}
+	for k, v in pairs(props) do
+		p[k] = v
+	end
+	return mk("TextLabel", p, parent)
+end
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.Touch
+		or input.UserInputType == Enum.UserInputType.MouseButton1
+end
+
+local function isEnd(input)
+	return input.UserInputState == Enum.UserInputState.End
+		or input.UserInputState == Enum.UserInputState.Cancel
+end
+
+local function safe(fn, ...)
+	if type(fn) ~= "function" then
+		return
+	end
+	local ok, err = pcall(fn, ...)
+	if not ok then
+		warn("[NOVA] callback error: " .. tostring(err))
+	end
+end
+
+---------------------------------------------------------------- main
+local function main()
+	local alive = true
+	local cleanups = {}
+	local reduce = false
+	local notifyOn = true
+	local accent = ACCENTS.Mint
+	local accentSubs = {}
+	local userScale = 1
+	local expanded = false
+	local userMoved = false
+	local minimized = false
+	local closing = false
+	local transition = 0
+	local debugLabel = nil
+	local current = nil
+	local tabs = {}
+	local groupSeq = 0
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = GUI_NAME
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	pcall(function()
+		gui.ScreenInsets = Enum.ScreenInsets.None
+	end)
+	if not mount(gui) then
+		error("no place to mount the GUI")
+	end
+
+	local function destroyAll()
+		if not alive then
+			return
+		end
+		alive = false
+		for i = #cleanups, 1, -1 do
+			pcall(cleanups[i])
+		end
+		pcall(function()
+			gui:Destroy()
+		end)
+		pcall(function()
+			if _G.NOVA_MAC_CLEANUP == destroyAll then
+				_G.NOVA_MAC_CLEANUP = nil
+			end
+		end)
+	end
+	pcall(function()
+		_G.NOVA_MAC_CLEANUP = destroyAll
+	end)
+
+	local function dur(t)
+		return reduce and 0 or t
+	end
+
+	local Quint = Enum.EasingStyle.Quint
+	local Quad = Enum.EasingStyle.Quad
+	local Sine = Enum.EasingStyle.Sine
+	local Back = Enum.EasingStyle.Back
+	local EIn = Enum.EasingDirection.In
+	local EOut = Enum.EasingDirection.Out
+
+	local function tween(obj, t, props, style, dir)
+		if not alive then
+			return
+		end
+		pcall(function()
+			TweenService:Create(obj, TweenInfo.new(dur(t), style or Quint, dir or EOut), props):Play()
+		end)
+	end
+
+	-- visible screen area (gui space), never larger than the real viewport
+	local function bounds()
+		local o, s = gui.AbsolutePosition, gui.AbsoluteSize
+		local maxX, maxY = o.X + s.X, o.Y + s.Y
+		local cam = workspace.CurrentCamera
+		if cam then
+			local v = cam.ViewportSize
+			if v.X > 0 and v.Y > 0 then
+				if s.X <= 0 then
+					maxX = v.X
+				else
+					maxX = math.min(maxX, v.X)
+				end
+				if s.Y <= 0 then
+					maxY = v.Y
+				else
+					maxY = math.min(maxY, v.Y)
+				end
+			end
+		end
+		if maxX - o.X < 100 or maxY - o.Y < 100 then
+			return 0, 0, 800, 360
+		end
+		return o.X, o.Y, maxX, maxY
+	end
+
+	local function clampIntoScreen(obj)
+		local minX, minY, maxX, maxY = bounds()
+		local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
+		local x = math.clamp(pos.X, minX, math.max(minX, maxX - size.X))
+		local y = math.clamp(pos.Y, minY, math.max(minY, maxY - size.Y))
+		if x ~= pos.X or y ~= pos.Y then
+			local p = obj.Position
+			obj.Position = UDim2.new(p.X.Scale, p.X.Offset + (x - pos.X), p.Y.Scale, p.Y.Offset + (y - pos.Y))
+		end
+	end
+
+	-- press feedback that releases itself when the finger starts scrolling
+	local function bindPress(obj, onDown, onUp)
+		obj.InputBegan:Connect(function(input)
+			if not isPress(input) then
+				return
+			end
+			local start = input.Position
+			local released = false
+			local function release()
+				if released then
+					return
+				end
+				released = true
+				onUp()
+			end
+			onDown()
+			local conn
+			conn = input.Changed:Connect(function()
+				if isEnd(input) then
+					conn:Disconnect()
+					release()
+				elseif (input.Position - start).Magnitude > 10 then
+					release()
+				end
+			end)
+		end)
+	end
+
+	local function makeDraggable(handle, target, onDragStart)
+		local state = { Moved = false }
+		local dragInput, startPointer, startPos, startAbs
+		local moveConn, endConn
+
+		local function stop()
+			if moveConn then
+				moveConn:Disconnect()
+				moveConn = nil
+			end
+			if endConn then
+				endConn:Disconnect()
+				endConn = nil
+			end
+			dragInput = nil
+		end
+		cleanups[#cleanups + 1] = stop
+
+		local function onMove(pointer)
+			local delta = pointer - startPointer
+			if not state.Moved then
+				if delta.Magnitude < 6 then
+					return
+				end
+				state.Moved = true
+				if onDragStart then
+					onDragStart()
+				end
+			end
+			local minX, minY, maxX, maxY = bounds()
+			local size = target.AbsoluteSize
+			local x = math.clamp(startAbs.X + delta.X, minX, math.max(minX, maxX - size.X))
+			local y = math.clamp(startAbs.Y + delta.Y, minY, math.max(minY, maxY - size.Y))
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + (x - startAbs.X),
+				startPos.Y.Scale,
+				startPos.Y.Offset + (y - startAbs.Y)
+			)
+		end
+
+		handle.InputBegan:Connect(function(input)
+			if not isPress(input) then
+				return
+			end
+			stop()
+			state.Moved = false
+			dragInput = input
+			startPointer = input.Position
+			startPos = target.Position
+			startAbs = target.AbsolutePosition
+			moveConn = UserInputService.InputChanged:Connect(function(i)
+				if not dragInput then
+					return
+				end
+				if
+					i == dragInput
+					or (
+						dragInput.UserInputType == Enum.UserInputType.MouseButton1
+						and i.UserInputType == Enum.UserInputType.MouseMovement
+					)
+				then
+					onMove(i.Position)
+				end
+			end)
+			endConn = input.Changed:Connect(function()
+				if isEnd(input) then
+					stop()
+				end
+			end)
+		end)
+		return state
+	end
+
+	---------------------------------------------------------------- notifications
+	local inset = 0
+	pcall(function()
+		inset = GuiService:GetGuiInset().Y
+	end)
+
+	local toasts = {}
+	local seq = 0
+
+	local toastHolder = mk("Frame", {
+		Name = "Toasts",
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, inset + 10),
+		Size = UDim2.new(0.92, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		ZIndex = 100,
+	}, gui)
+	mk("UISizeConstraint", { MaxSize = Vector2.new(320, math.huge) }, toastHolder)
+	mk("UIListLayout", {
+		Padding = UDim.new(0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+	}, toastHolder)
+
+	local function removeToast(e, instant)
+		if e.dead then
+			return
+		end
+		e.dead = true
+		for i, v in ipairs(toasts) do
+			if v == e then
+				table.remove(toasts, i)
+				break
+			end
+		end
+		if instant or not alive then
+			pcall(function()
+				e.slot:Destroy()
+			end)
+			return
+		end
+		tween(e.card, 0.2, { BackgroundTransparency = 1, Position = UDim2.new(0, 0, 0, -10) }, Sine, EIn)
+		tween(e.stroke, 0.2, { Transparency = 1 }, Sine, EIn)
+		tween(e.bar, 0.2, { BackgroundTransparency = 1 }, Sine, EIn)
+		tween(e.title, 0.2, { TextTransparency = 1 }, Sine, EIn)
+		tween(e.desc, 0.2, { TextTransparency = 1 }, Sine, EIn)
+		task.delay(dur(0.2) + 0.02, function()
+			if not alive or not e.slot.Parent then
+				return
+			end
+			local h = e.slot.AbsoluteSize.Y
+			e.slot.AutomaticSize = Enum.AutomaticSize.None
+			e.slot.ClipsDescendants = true
+			e.slot.Size = UDim2.new(1, 0, 0, h)
+			tween(e.slot, 0.18, { Size = UDim2.new(1, 0, 0, 0) }, Quint)
+			task.delay(dur(0.18) + 0.03, function()
+				pcall(function()
+					e.slot:Destroy()
+				end)
+			end)
+		end)
+	end
+
+	local function notify(o)
+		if not alive then
+			return
+		end
+		if not notifyOn and not o.Force then
+			return
+		end
+		while #toasts >= 3 do
+			removeToast(toasts[1], true)
+		end
+		seq = seq + 1
+		local slot = mk("Frame", {
+			BackgroundTransparency = 1,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, 0, 0, 0),
+			LayoutOrder = seq,
+		}, toastHolder)
+		local card = mk("TextButton", {
+			Text = "",
+			AutoButtonColor = false,
+			BackgroundColor3 = CARD,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Position = UDim2.new(0, 0, 0, -14),
+			Size = UDim2.new(1, 0, 0, 0),
+		}, slot)
+		corner(card, 10)
+		local st = stroke(card, 1, 1)
+		pad(card, 10, 10, 16, 14)
+		list(card, 2)
+		local bar = mk("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, -9, 0.5, 0),
+			Size = UDim2.new(0, 3, 1, -4),
+			BackgroundColor3 = accent,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+		}, card)
+		corner(bar, 2)
+		local title = label({
+			Text = o.Title or "NOVA",
+			Font = Enum.Font.GothamBold,
+			TextSize = 13,
+			TextTransparency = 1,
+			TextWrapped = true,
+			TextTruncate = Enum.TextTruncate.None,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, 0, 0, 0),
+			LayoutOrder = 1,
+		}, card)
+		local desc = label({
+			Text = o.Description or "",
+			TextSize = 12,
+			TextTransparency = 1,
+			TextWrapped = true,
+			TextTruncate = Enum.TextTruncate.None,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, 0, 0, 0),
+			LayoutOrder = 2,
+		}, card)
+		local e = { slot = slot, card = card, stroke = st, bar = bar, title = title, desc = desc, dead = false }
+		toasts[#toasts + 1] = e
+		card.Activated:Connect(function()
+			removeToast(e)
+		end)
+		tween(card, 0.35, { BackgroundTransparency = 0.02, Position = UDim2.new(0, 0, 0, 0) })
+		tween(st, 0.35, { Transparency = 0.9 })
+		tween(bar, 0.35, { BackgroundTransparency = 0 })
+		tween(title, 0.35, { TextTransparency = 0.05 })
+		tween(desc, 0.35, { TextTransparency = 0.45 })
+		task.delay(o.Lifetime or 3, function()
+			if alive then
+				removeToast(e)
+			end
+		end)
+	end
+
+	---------------------------------------------------------------- window skeleton
+	local base = mk("Frame", {
+		Name = "Base",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(400, 180),
+		Size = UDim2.fromOffset(560, 300),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.02,
+		BorderSizePixel = 0,
+		Active = true,
+	}, gui)
+	corner(base, 12)
+	local baseStroke = stroke(base, 1, 1)
+	local baseGrad = mk("UIGradient", {
+		Color = ColorSequence.new(THEMES.Dark[1], THEMES.Dark[2]),
+		Rotation = 90,
+	}, base)
+	local baseScale = mk("UIScale", { Scale = 0.92 }, base)
+
+	local sidebar = mk("Frame", {
+		Name = "Sidebar",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(0, 124, 1, 0),
+	}, base)
+	mk("Frame", {
+		Name = "Divider",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0, 1, 1, 0),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+	}, sidebar)
+
+	local controls = mk("Frame", {
+		Name = "Controls",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 38),
+	}, sidebar)
+	mk("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+	}, controls)
+
+	local function dot(x, color)
+		local b = mk("TextButton", {
+			Text = "",
+			AutoButtonColor = false,
+			BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(30, 38),
+			Position = UDim2.fromOffset(x, 0),
+		}, controls)
+		local d = mk("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(12, 12),
+			BackgroundColor3 = color,
+			BorderSizePixel = 0,
+		}, b)
+		corner(d, 6)
+		bindPress(b, function()
+			tween(d, 0.1, { Size = UDim2.fromOffset(9, 9) })
+		end, function()
+			tween(d, 0.3, { Size = UDim2.fromOffset(12, 12) }, Back)
+		end)
+		return b
+	end
+	local exitBtn = dot(6, RED)
+	local minBtn = dot(36, YELLOW)
+	local maxBtn = dot(66, GREEN)
+
+	local info = mk("Frame", {
+		Name = "Information",
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 38),
+		Size = UDim2.new(1, 0, 0, 58),
+	}, sidebar)
+	label({
+		Text = "NOVA",
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+		TextTransparency = 0.05,
+		Position = UDim2.fromOffset(14, 9),
+		Size = UDim2.new(1, -22, 0, 22),
+	}, info)
+	label({
+		Text = "Mobile UI",
+		TextSize = 12,
+		TextTransparency = 0.65,
+		Position = UDim2.fromOffset(14, 32),
+		Size = UDim2.new(1, -22, 0, 16),
+	}, info)
+
+	local tabList = mk("ScrollingFrame", {
+		Name = "Tabs",
+		Active = true,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Position = UDim2.fromOffset(0, 96),
+		Size = UDim2.new(1, 0, 1, -156),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 2,
+		ScrollBarImageTransparency = 0.8,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ElasticBehavior = Enum.ElasticBehavior.Always,
+	}, sidebar)
+	list(tabList, 14)
+	pad(tabList, 8, 8, 8, 8)
+
+	local user = mk("Frame", {
+		Name = "UserInfo",
+		BackgroundTransparency = 1,
+		Position = UDim2.new(0, 0, 1, -60),
+		Size = UDim2.new(1, 0, 0, 60),
+	}, sidebar)
+	mk("Frame", {
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+	}, user)
+	local avatar = mk("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 12, 0.5, 0),
+		Size = UDim2.fromOffset(32, 32),
+		BackgroundColor3 = Color3.fromRGB(44, 44, 48),
+		BorderSizePixel = 0,
+	}, user)
+	corner(avatar, 16)
+	stroke(avatar, 0.9, 1)
+	label({
+		Text = string.upper(string.sub(LocalPlayer.DisplayName, 1, 1)),
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextTransparency = 0.1,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Size = UDim2.fromScale(1, 1),
+	}, avatar)
+	label({
+		Text = LocalPlayer.DisplayName,
+		TextSize = 13,
+		TextTransparency = 0.1,
+		Position = UDim2.new(0, 52, 0, 12),
+		Size = UDim2.new(1, -58, 0, 16),
+	}, user)
+	label({
+		Text = "@" .. LocalPlayer.Name,
+		TextSize = 11,
+		TextTransparency = 0.7,
+		Position = UDim2.new(0, 52, 0, 30),
+		Size = UDim2.new(1, -58, 0, 14),
+	}, user)
+
+	local content = mk("Frame", {
+		Name = "Content",
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(124, 0),
+		Size = UDim2.new(1, -124, 1, 0),
+	}, base)
+	local header = mk("Frame", {
+		Name = "Header",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 48),
+	}, content)
+	local headerTitle = label({
+		Text = "",
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+		TextTransparency = 0.05,
+		Position = UDim2.fromOffset(18, 0),
+		Size = UDim2.new(1, -78, 1, 0),
+	}, header)
+	local pill = mk("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(34, 20),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.94,
+		BorderSizePixel = 0,
+	}, header)
+	corner(pill, 10)
+	stroke(pill, 0.92, 1)
+	label({
+		Text = VERSION,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextTransparency = 0.45,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Size = UDim2.fromScale(1, 1),
+	}, pill)
+	mk("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+	}, header)
+
+	local pages = mk("Frame", {
+		Name = "Pages",
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Position = UDim2.fromOffset(0, 49),
+		Size = UDim2.new(1, 0, 1, -49),
+	}, content)
+
+	-- soft edges that show when there is more to scroll
+	local fadeColor = Color3.fromRGB(17, 17, 18)
+	local fadeTop = mk("Frame", {
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundColor3 = fadeColor,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 5,
+	}, pages)
+	mk("UIGradient", {
+		Rotation = 90,
+		Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+	}, fadeTop)
+	local fadeBottom = mk("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 22),
+		BackgroundColor3 = fadeColor,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 5,
+	}, pages)
+	mk("UIGradient", {
+		Rotation = 90,
+		Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0) }),
+	}, fadeBottom)
+
+	local function updateFades()
+		if not current then
+			return
+		end
+		local p = current.Page
+		local y = p.CanvasPosition.Y
+		local maxY = p.AbsoluteCanvasSize.Y - p.AbsoluteWindowSize.Y
+		fadeTop.Visible = y > 3
+		fadeBottom.Visible = maxY > 3 and y < maxY - 3
+	end
+
+	---------------------------------------------------------------- theme / accent
+	local function applyTheme(name, animated)
+		local t = THEMES[name]
+		if not t then
+			return
+		end
+		local k = baseGrad.Color.Keypoints
+		local c0, c1 = k[1].Value, k[#k].Value
+		local mid = t[1]:Lerp(t[2], 0.5)
+		if animated and not reduce then
+			local nv = Instance.new("NumberValue")
+			local conn
+			conn = nv.Changed:Connect(function(a)
+				baseGrad.Color = ColorSequence.new(c0:Lerp(t[1], a), c1:Lerp(t[2], a))
+			end)
+			local tw = TweenService:Create(nv, TweenInfo.new(0.3, Sine), { Value = 1 })
+			tw.Completed:Connect(function()
+				conn:Disconnect()
+				nv:Destroy()
+				fadeTop.BackgroundColor3 = mid
+				fadeBottom.BackgroundColor3 = mid
+			end)
+			tw:Play()
+		else
+			baseGrad.Color = ColorSequence.new(t[1], t[2])
+			fadeTop.BackgroundColor3 = mid
+			fadeBottom.BackgroundColor3 = mid
+		end
+	end
+
+	local function setAccent(name)
+		local col = ACCENTS[name]
+		if not col then
+			return
+		end
+		accent = col
+		for _, fn in ipairs(accentSubs) do
+			pcall(fn, col)
+		end
+	end
+
+	---------------------------------------------------------------- tabs
+	local function selectTab(t, instant)
+		if current == t then
+			return
+		end
+		if current then
+			current.Page.Visible = false
+			tween(current.Btn, 0.2, { BackgroundTransparency = 1 })
+			tween(current.Text, 0.2, { TextTransparency = 0.5 })
+			tween(current.Mark, 0.2, { BackgroundTransparency = 1 })
+		end
+		current = t
+		t.Page.Visible = true
+		if not instant then
+			t.Page.Position = UDim2.fromOffset(18, 0)
+			tween(t.Page, 0.3, { Position = UDim2.fromOffset(0, 0) })
+		end
+		tween(t.Btn, 0.2, { BackgroundTransparency = 0.92 })
+		tween(t.Text, 0.2, { TextTransparency = 0.05 })
+		tween(t.Mark, 0.2, { BackgroundTransparency = 0 })
+		headerTitle.Text = t.Name
+		task.defer(updateFades)
+	end
+
+	---------------------------------------------------------------- sections / elements
+	local function newSection(tab, sopts)
+		local sec = mk("Frame", {
+			Name = "Section",
+			BackgroundColor3 = WHITE,
+			BackgroundTransparency = 0.975,
+			BorderSizePixel = 0,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, 0, 0, 0),
+			LayoutOrder = tab.Count,
+		}, tab.Page)
+		corner(sec, 10)
+		stroke(sec, 0.94, 1)
+		list(sec, 4)
+		pad(sec, 10, 10, 8, 8)
+
+		local S = {}
+		local n = 0
+		local function nextOrder()
+			n = n + 1
+			return n
+		end
+
+		if sopts and sopts.Name then
+			label({
+				Text = string.upper(sopts.Name),
+				Font = Enum.Font.GothamBold,
+				TextSize = 11,
+				TextTransparency = 0.5,
+				Size = UDim2.new(1, 0, 0, 22),
+				LayoutOrder = nextOrder(),
+			}, sec)
+			local head = sec:FindFirstChildOfClass("TextLabel")
+			if head then
+				mk("UIPadding", { PaddingLeft = UDim.new(0, 8) }, head)
+			end
+		end
+
+		local function row(height)
+			local r = mk("TextButton", {
+				Text = "",
+				AutoButtonColor = false,
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				Size = UDim2.new(1, 0, 0, height),
+				LayoutOrder = nextOrder(),
+			}, sec)
+			corner(r, 8)
+			pad(r, 0, 0, 8, 8)
+			bindPress(r, function()
+				tween(r, 0.1, { BackgroundTransparency = 0.95 })
+			end, function()
+				tween(r, 0.3, { BackgroundTransparency = 1 })
+			end)
+			return r
+		end
+
+		function S:Toggle(o)
+			local hasDesc = o.Description ~= nil and o.Description ~= ""
+			local r = row(hasDesc and 56 or 46)
+			local textBox = mk("Frame", {
+				BackgroundTransparency = 1,
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 0, 0.5, 0),
+				Size = UDim2.new(1, -56, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+			}, r)
+			list(textBox, 2)
+			local name = label({
+				Text = o.Name or "Toggle",
+				TextSize = 14,
+				Size = UDim2.new(1, 0, 0, 18),
+				LayoutOrder = 1,
+			}, textBox)
+			if hasDesc then
+				label({
+					Text = o.Description,
+					TextSize = 11,
+					TextTransparency = 0.65,
+					Size = UDim2.new(1, 0, 0, 14),
+					LayoutOrder = 2,
+				}, textBox)
+			end
+			local track = mk("Frame", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, 0, 0.5, 0),
+				Size = UDim2.fromOffset(44, 26),
+				BackgroundColor3 = OFF_TRACK,
+				BackgroundTransparency = 0.1,
+				BorderSizePixel = 0,
+			}, r)
+			corner(track, 13)
+			local knob = mk("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new(0, 13, 0.5, 0),
+				Size = UDim2.fromOffset(20, 20),
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 0.15,
+				BorderSizePixel = 0,
+			}, track)
+			corner(knob, 10)
+
+			local T = { Value = o.Default == true }
+			local function render(v, animate)
+				local pTrack = { BackgroundColor3 = v and accent or OFF_TRACK, BackgroundTransparency = v and 0 or 0.1 }
+				local pKnob = {
+					Position = v and UDim2.new(1, -13, 0.5, 0) or UDim2.new(0, 13, 0.5, 0),
+					BackgroundTransparency = v and 0 or 0.15,
+				}
+				local pText = { TextTransparency = v and 0.05 or 0.45 }
+				if animate then
+					tween(track, 0.2, pTrack, Quad)
+					tween(knob, 0.25, pKnob, Back)
+					tween(name, 0.2, pText, Quad)
+				else
+					track.BackgroundColor3 = pTrack.BackgroundColor3
+					track.BackgroundTransparency = pTrack.BackgroundTransparency
+					knob.Position = pKnob.Position
+					knob.BackgroundTransparency = pKnob.BackgroundTransparency
+					name.TextTransparency = pText.TextTransparency
+				end
+			end
+			function T:Set(v, silent)
+				v = v and true or false
+				if v == T.Value then
+					return
+				end
+				T.Value = v
+				render(v, true)
+				if not silent then
+					safe(o.Callback, v)
+				end
+			end
+			render(T.Value, false)
+			accentSubs[#accentSubs + 1] = function(col)
+				if T.Value then
+					tween(track, 0.25, { BackgroundColor3 = col })
+				end
+			end
+			bindPress(r, function()
+				tween(knob, 0.12, { Size = UDim2.fromOffset(25, 20) })
+			end, function()
+				tween(knob, 0.25, { Size = UDim2.fromOffset(20, 20) }, Back)
+			end)
+			r.Activated:Connect(function()
+				T:Set(not T.Value)
+			end)
+			return T
+		end
+
+		function S:Button(o)
+			local r = row(46)
+			label({
+				Text = o.Name or "Button",
+				TextSize = 14,
+				TextTransparency = 0.2,
+				Size = UDim2.new(1, -66, 1, 0),
+			}, r)
+			local chip = mk("Frame", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, 0, 0.5, 0),
+				Size = UDim2.fromOffset(56, 28),
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 0.93,
+				BorderSizePixel = 0,
+			}, r)
+			corner(chip, 14)
+			stroke(chip, 0.9, 1)
+			local chipText = label({
+				Text = o.ButtonText or "Run",
+				Font = Enum.Font.GothamBold,
+				TextSize = 12,
+				TextColor3 = accent,
+				TextTransparency = 0,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				Size = UDim2.fromScale(1, 1),
+			}, chip)
+			accentSubs[#accentSubs + 1] = function(col)
+				tween(chipText, 0.25, { TextColor3 = col })
+			end
+			bindPress(r, function()
+				tween(chip, 0.1, { BackgroundTransparency = 0.8, Size = UDim2.fromOffset(52, 26) })
+			end, function()
+				tween(chip, 0.3, { BackgroundTransparency = 0.93, Size = UDim2.fromOffset(56, 28) }, Back)
+			end)
+			r.Activated:Connect(function()
+				safe(o.Callback)
+			end)
+		end
+
+		function S:Slider(o)
+			local min = o.Minimum or 0
+			local max = o.Maximum or 100
+			local prec = o.Precision or 0
+			local mult = 10 ^ prec
+			local fmt = "%." .. tostring(prec) .. "f"
+			local S2 = { Value = o.Default or min }
+
+			local frame = mk("Frame", {
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 0, 64),
+				LayoutOrder = nextOrder(),
+			}, sec)
+			pad(frame, 0, 0, 8, 8)
+			label({
+				Text = o.Name or "Slider",
+				TextSize = 14,
+				Size = UDim2.new(1, -64, 0, 28),
+			}, frame)
+			local box = mk("Frame", {
+				AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.new(1, 0, 0, 3),
+				Size = UDim2.fromOffset(52, 24),
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 0.94,
+				BorderSizePixel = 0,
+			}, frame)
+			corner(box, 6)
+			stroke(box, 0.9, 1)
+			local valueLbl = label({
+				Text = "",
+				Font = Enum.Font.GothamBold,
+				TextSize = 12,
+				TextTransparency = 0.1,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				Size = UDim2.fromScale(1, 1),
+			}, box)
+			local hit = mk("TextButton", {
+				Text = "",
+				AutoButtonColor = false,
+				BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(0, 28),
+				Size = UDim2.new(1, 0, 0, 36),
+			}, frame)
+			local bar = mk("Frame", {
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 0, 0.5, 0),
+				Size = UDim2.new(1, 0, 0, 5),
+				BackgroundColor3 = OFF_TRACK,
+				BorderSizePixel = 0,
+			}, hit)
+			corner(bar, 3)
+			local fill = mk("Frame", {
+				Size = UDim2.fromScale(0, 1),
+				BackgroundColor3 = accent,
+				BorderSizePixel = 0,
+			}, bar)
+			corner(fill, 3)
+			local head = mk("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0, 0.5),
+				Size = UDim2.fromOffset(18, 18),
+				BackgroundColor3 = WHITE,
+				BorderSizePixel = 0,
+			}, hit)
+			corner(head, 9)
+			accentSubs[#accentSubs + 1] = function(col)
+				tween(fill, 0.25, { BackgroundColor3 = col })
+			end
+
+			local function show(v)
+				local a = 0
+				if max > min then
+					a = math.clamp((v - min) / (max - min), 0, 1)
+				end
+				fill.Size = UDim2.fromScale(a, 1)
+				head.Position = UDim2.fromScale(a, 0.5)
+				valueLbl.Text = string.format(fmt, v)
+			end
+			local function setValue(v, silent)
+				v = math.clamp(math.floor(v * mult + 0.5) / mult, min, max)
+				if v == S2.Value and valueLbl.Text ~= "" then
+					return
+				end
+				S2.Value = v
+				show(v)
+				if not silent then
+					safe(o.Callback, v)
+				end
+			end
+			function S2:Set(v)
+				setValue(v, false)
+			end
+			setValue(S2.Value, true)
+
+			local function fromX(x)
+				local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
+				setValue(min + a * (max - min), false)
+			end
+
+			-- horizontal drag changes the value, vertical drag scrolls the page
+			hit.InputBegan:Connect(function(input)
+				if not isPress(input) then
+					return
+				end
+				local start = input.Position
+				local mode = nil
+				local mv, en
+				local function finish()
+					if mv then
+						mv:Disconnect()
+					end
+					if en then
+						en:Disconnect()
+					end
+					tab.Page.ScrollingEnabled = true
+					tween(head, 0.25, { Size = UDim2.fromOffset(18, 18) }, Back)
+				end
+				mv = UserInputService.InputChanged:Connect(function(i)
+					if not alive then
+						finish()
+						return
+					end
+					if
+						i == input
+						or (
+							input.UserInputType == Enum.UserInputType.MouseButton1
+							and i.UserInputType == Enum.UserInputType.MouseMovement
+						)
+					then
+						local d = i.Position - start
+						if mode == nil then
+							if math.abs(d.X) >= 5 and math.abs(d.X) > math.abs(d.Y) then
+								mode = "drag"
+								tab.Page.ScrollingEnabled = false
+								tween(head, 0.12, { Size = UDim2.fromOffset(24, 24) })
+							elseif math.abs(d.Y) >= 8 then
+								mode = "scroll"
+							end
+						end
+						if mode == "drag" then
+							fromX(i.Position.X)
+						end
+					end
+				end)
+				en = input.Changed:Connect(function()
+					if isEnd(input) then
+						if mode == nil then
+							fromX(input.Position.X)
+						end
+						finish()
+					end
+				end)
+			end)
+			return S2
+		end
+
+		function S:Dropdown(o)
+			local options = o.Options or {}
+			local D = { Value = o.Default or options[1] }
+			local open = false
+			local holder = mk("Frame", {
+				BackgroundTransparency = 1,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Size = UDim2.new(1, 0, 0, 0),
+				LayoutOrder = nextOrder(),
+			}, sec)
+			list(holder, 4)
+			local head = mk("TextButton", {
+				Text = "",
+				AutoButtonColor = false,
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				Size = UDim2.new(1, 0, 0, 46),
+				LayoutOrder = 1,
+			}, holder)
+			corner(head, 8)
+			pad(head, 0, 0, 8, 8)
+			bindPress(head, function()
+				tween(head, 0.1, { BackgroundTransparency = 0.95 })
+			end, function()
+				tween(head, 0.3, { BackgroundTransparency = 1 })
+			end)
+			label({ Text = o.Name or "Dropdown", TextSize = 14, Size = UDim2.new(0.5, 0, 1, 0) }, head)
+			local valueLbl = label({
+				Text = tostring(D.Value or ""),
+				TextSize = 14,
+				TextTransparency = 0.1,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.fromScale(1, 0),
+				Size = UDim2.new(0.5, 0, 1, 0),
+			}, head)
+			local boxH = #options * 38 + math.max(0, #options - 1) * 2 + 8
+			local box = mk("Frame", {
+				Visible = false,
+				ClipsDescendants = true,
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 0.96,
+				BorderSizePixel = 0,
+				Size = UDim2.new(1, 0, 0, 0),
+				LayoutOrder = 2,
+			}, holder)
+			corner(box, 8)
+			stroke(box, 0.93, 1)
+			list(box, 2)
+			pad(box, 4, 4, 4, 4)
+
+			local optLabels = {}
+			local function mark()
+				for name, lbl in pairs(optLabels) do
+					lbl.TextTransparency = (name == D.Value) and 0.05 or 0.5
+				end
+			end
+			local function setOpen(v)
+				open = v
+				if v then
+					box.Visible = true
+					tween(box, 0.28, { Size = UDim2.new(1, 0, 0, boxH) })
+				else
+					tween(box, 0.2, { Size = UDim2.new(1, 0, 0, 0) }, Quint, EIn)
+					task.delay(dur(0.2) + 0.02, function()
+						if alive and not open then
+							box.Visible = false
+						end
+					end)
+				end
+			end
+			for i, name in ipairs(options) do
+				local ob = mk("TextButton", {
+					Text = "",
+					AutoButtonColor = false,
+					BackgroundColor3 = WHITE,
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					Size = UDim2.new(1, 0, 0, 38),
+					LayoutOrder = i,
+				}, box)
+				corner(ob, 6)
+				optLabels[name] = label({
+					Text = tostring(name),
+					TextSize = 14,
+					Position = UDim2.fromOffset(10, 0),
+					Size = UDim2.new(1, -20, 1, 0),
+				}, ob)
+				bindPress(ob, function()
+					tween(ob, 0.1, { BackgroundTransparency = 0.93 })
+				end, function()
+					tween(ob, 0.3, { BackgroundTransparency = 1 })
+				end)
+				ob.Activated:Connect(function()
+					D.Value = name
+					valueLbl.Text = tostring(name)
+					mark()
+					setOpen(false)
+					safe(o.Callback, name)
+				end)
+			end
+			mark()
+			head.Activated:Connect(function()
+				setOpen(not open)
+			end)
+			return D
+		end
+
+		function S:Input(o)
+			local f = mk("Frame", {
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 0, 46),
+				LayoutOrder = nextOrder(),
+			}, sec)
+			pad(f, 0, 0, 8, 8)
+			label({ Text = o.Name or "Input", TextSize = 14, Size = UDim2.new(0.4, 0, 1, 0) }, f)
+			local tb = mk("TextBox", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, 0, 0.5, 0),
+				Size = UDim2.new(0.6, -6, 0, 34),
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 0.94,
+				BorderSizePixel = 0,
+				Font = Enum.Font.Gotham,
+				TextSize = 13,
+				TextColor3 = WHITE,
+				PlaceholderText = o.Placeholder or "",
+				PlaceholderColor3 = Color3.fromRGB(140, 140, 140),
+				Text = o.Default or "",
+				ClearTextOnFocus = false,
+				TextXAlignment = Enum.TextXAlignment.Left,
+			}, f)
+			corner(tb, 8)
+			local tbStroke = stroke(tb, 0.9, 1)
+			pad(tb, 0, 0, 10, 10)
+			tb.Focused:Connect(function()
+				tween(tbStroke, 0.2, { Transparency = 0.55 })
+			end)
+			tb.FocusLost:Connect(function()
+				tween(tbStroke, 0.25, { Transparency = 0.9 })
+				safe(o.Callback, tb.Text)
+			end)
+			return tb
+		end
+
+		function S:Label(o)
+			local lbl = label({
+				Text = o.Text or "",
+				TextSize = 13,
+				TextWrapped = true,
+				TextTruncate = Enum.TextTruncate.None,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Size = UDim2.new(1, 0, 0, 0),
+				LayoutOrder = nextOrder(),
+			}, sec)
+			mk("UIPadding", {
+				PaddingLeft = UDim.new(0, 8),
+				PaddingRight = UDim.new(0, 8),
+				PaddingTop = UDim.new(0, 4),
+				PaddingBottom = UDim.new(0, 6),
+			}, lbl)
+			return lbl
+		end
+
+		function S:Divider()
+			mk("Frame", {
+				Size = UDim2.new(1, -16, 0, 1),
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = 0.93,
+				BorderSizePixel = 0,
+				LayoutOrder = nextOrder(),
+			}, sec)
+		end
+
+		return S
+	end
+
+	local function newTab(group, topts)
+		local btn = mk("TextButton", {
+			Text = "",
+			AutoButtonColor = false,
+			BackgroundColor3 = WHITE,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			Size = UDim2.new(1, 0, 0, 40),
+			LayoutOrder = #tabs + 1,
+		}, group)
+		corner(btn, 8)
+		local mark = mk("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 3, 0.5, 0),
+			Size = UDim2.fromOffset(3, 16),
+			BackgroundColor3 = accent,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+		}, btn)
+		corner(mark, 2)
+		local text = label({
+			Text = topts.Name or "Tab",
+			TextSize = 14,
+			Position = UDim2.fromOffset(16, 0),
+			Size = UDim2.new(1, -22, 1, 0),
+		}, btn)
+		bindPress(btn, function()
+			if current == nil or current.Btn ~= btn then
+				tween(btn, 0.1, { BackgroundTransparency = 0.95 })
+			end
+		end, function()
+			if current == nil or current.Btn ~= btn then
+				tween(btn, 0.3, { BackgroundTransparency = 1 })
+			end
+		end)
+		local page = mk("ScrollingFrame", {
+			Name = "Page",
+			Visible = false,
+			Active = true,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			Size = UDim2.fromScale(1, 1),
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollBarThickness = 4,
+			ScrollBarImageTransparency = 0.6,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			ElasticBehavior = Enum.ElasticBehavior.Always,
+		}, pages)
+		list(page, 12)
+		pad(page, 12, 24, 12, 12)
+
+		local T = { Name = topts.Name or "Tab", Btn = btn, Text = text, Mark = mark, Page = page, Count = 0 }
+		tabs[#tabs + 1] = T
+		accentSubs[#accentSubs + 1] = function(col)
+			mark.BackgroundColor3 = col
+		end
+		page:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+			if current == T then
+				updateFades()
+			end
+		end)
+		page:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(function()
+			if current == T then
+				updateFades()
+			end
+		end)
+		page:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(function()
+			if current == T then
+				updateFades()
+			end
+		end)
+		btn.Activated:Connect(function()
+			selectTab(T)
+		end)
+		function T:Section(sopts)
+			T.Count = T.Count + 1
+			return newSection(T, sopts)
+		end
+		function T:Select()
+			selectTab(T)
+		end
+		if #tabs == 1 then
+			selectTab(T, true)
+		end
+		return T
+	end
+
+	---------------------------------------------------------------- layout (fits the real screen)
+	local function updateDebug()
+		if not debugLabel then
+			return
+		end
+		local minX, minY, maxX, maxY = bounds()
+		local s = base.AbsoluteSize
+		debugLabel.Text = string.format(
+			"Screen %dx%d | Window %dx%d | Scale %.2f",
+			math.floor(maxX - minX),
+			math.floor(maxY - minY),
+			math.floor(s.X),
+			math.floor(s.Y),
+			userScale
+		)
+	end
+
+	local function layout(animated)
+		if not alive then
+			return
+		end
+		local minX, minY, maxX, maxY = bounds()
+		local availW = (maxX - minX) / userScale - 24
+		local availH = (maxY - minY) / userScale - 20
+		local w, h
+		if expanded then
+			w, h = availW, availH
+		else
+			w = math.max(200, math.min(availW, 620))
+			h = math.max(160, math.min(availH, 400))
+		end
+		w = math.floor(math.min(w, availW))
+		h = math.floor(math.min(h, availH))
+		local sideW = math.clamp(math.floor(w * 0.26), 96, 132)
+		sidebar.Size = UDim2.new(0, sideW, 1, 0)
+		content.Position = UDim2.fromOffset(sideW, 0)
+		content.Size = UDim2.new(1, -sideW, 1, 0)
+		local size = UDim2.fromOffset(w, h)
+		if animated then
+			tween(base, 0.35, { Size = size })
+		else
+			base.Size = size
+		end
+		if not userMoved or expanded then
+			local cx = (minX + maxX) / 2 - gui.AbsolutePosition.X
+			local cy = (minY + maxY) / 2 - gui.AbsolutePosition.Y
+			local pos = UDim2.fromOffset(cx, cy)
+			if animated then
+				tween(base, 0.35, { Position = pos })
+			else
+				base.Position = pos
+			end
+		else
+			task.defer(function()
+				if alive then
+					clampIntoScreen(base)
+				end
+			end)
+		end
+		task.defer(updateDebug)
+	end
+
+	makeDraggable(controls, base, function()
+		userMoved = true
+	end)
+	makeDraggable(info, base, function()
+		userMoved = true
+	end)
+	makeDraggable(header, base, function()
+		userMoved = true
+	end)
+
+	---------------------------------------------------------------- minimize / expand / close
+	local bubble = mk("TextButton", {
+		Name = "Bubble",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(50, 120),
+		Size = UDim2.fromOffset(48, 48),
+		BackgroundColor3 = CARD,
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+		Text = "N",
+		Font = Enum.Font.GothamBold,
+		TextSize = 20,
+		TextColor3 = WHITE,
+		Visible = false,
+		ZIndex = 50,
+	}, gui)
+	corner(bubble, 24)
+	stroke(bubble, 0.7, 1.5)
+	local bubbleScale = mk("UIScale", { Scale = 0.4 }, bubble)
+	local bubbleDrag = makeDraggable(bubble, bubble)
+
+	local function setMinimized(v)
+		if v == minimized or closing then
+			return
+		end
+		minimized = v
+		transition = transition + 1
+		local id = transition
+		if v then
+			local minX, minY, maxX, maxY = bounds()
+			local c = minBtn.AbsolutePosition + minBtn.AbsoluteSize / 2
+			bubble.Position = UDim2.fromOffset(
+				math.clamp(c.X, minX + 30, math.max(minX + 30, maxX - 30)),
+				math.clamp(c.Y, minY + 30, math.max(minY + 30, maxY - 30))
+			)
+			bubbleScale.Scale = 0.4
+			bubble.Visible = true
+			tween(bubbleScale, 0.35, { Scale = 1 }, Back)
+			tween(baseScale, 0.22, { Scale = userScale * 0.85 }, Quint, EIn)
+			task.delay(dur(0.22) + 0.02, function()
+				if alive and id == transition then
+					base.Visible = false
+				end
+			end)
+		else
+			base.Visible = true
+			baseScale.Scale = userScale * 0.85
+			tween(baseScale, 0.35, { Scale = userScale }, Back)
+			tween(bubbleScale, 0.2, { Scale = 0.4 }, Quint, EIn)
+			task.delay(dur(0.2) + 0.02, function()
+				if alive and id == transition then
+					bubble.Visible = false
+				end
+			end)
+			task.defer(function()
+				if alive then
+					layout(false)
+				end
+			end)
+		end
+	end
+
+	local function closeGui()
+		if closing then
+			return
+		end
+		closing = true
+		tween(baseScale, 0.2, { Scale = userScale * 0.9 }, Quint, EIn)
+		task.delay(dur(0.2) + 0.02, destroyAll)
+	end
+
+	minBtn.Activated:Connect(function()
+		setMinimized(true)
+	end)
+	maxBtn.Activated:Connect(function()
+		expanded = not expanded
+		layout(true)
+	end)
+	exitBtn.Activated:Connect(closeGui)
+	bubble.Activated:Connect(function()
+		if not bubbleDrag.Moved then
+			setMinimized(false)
+		end
+	end)
+
+	local function onResize()
+		task.defer(function()
+			if not alive then
+				return
+			end
+			if not minimized then
+				layout(false)
+			end
+			if bubble.Visible then
+				clampIntoScreen(bubble)
+			end
+		end)
+	end
+	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(onResize)
+	local camConn = nil
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		if cam then
+			camConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(onResize)
+		end
+	end)
+	cleanups[#cleanups + 1] = function()
+		if camConn then
+			camConn:Disconnect()
+		end
+	end
+
+	---------------------------------------------------------------- public API
+	local W = { Base = base }
+
+	function W:TabGroup()
+		groupSeq = groupSeq + 1
+		local g = mk("Frame", {
+			BackgroundTransparency = 1,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, 0, 0, 0),
+			LayoutOrder = groupSeq,
+		}, tabList)
+		list(g, 4)
+		local G = {}
+		function G:Tab(topts)
+			return newTab(g, topts or {})
+		end
+		return G
+	end
+	function W:Notify(o)
+		notify(o or {})
+	end
+	function W:SetNotifications(v)
+		notifyOn = v and true or false
+	end
+	function W:SetPerformanceMode(v)
+		reduce = v and true or false
+	end
+	function W:SetTheme(name)
+		applyTheme(name, true)
+	end
+	function W:SetAccent(name)
+		setAccent(name)
+	end
+	function W:SetScale(n)
+		userScale = math.clamp(n, 0.6, 1.4)
+		if not minimized then
+			tween(baseScale, 0.15, { Scale = userScale })
+			layout(false)
+		end
+	end
+	function W:Unload()
+		closeGui()
+	end
+
+	---------------------------------------------------------------- demo content
+	local Window = W
+	local Group = Window:TabGroup()
+
+	local Main = Group:Tab({ Name = "Main" })
+	local S1 = Main:Section({ Name = "Controls" })
+	S1:Toggle({
+		Name = "Enable Feature",
+		Description = "Demo switch with a description",
+		Default = false,
+		Callback = function(v)
+			Window:Notify({ Title = "Enable Feature", Description = v and "Turned on" or "Turned off", Lifetime = 2 })
+		end,
+	})
+	S1:Toggle({
+		Name = "Show Hints",
+		Default = true,
+		Callback = function(v)
+			Window:Notify({ Title = "Show Hints", Description = v and "Turned on" or "Turned off", Lifetime = 2 })
+		end,
+	})
+	S1:Slider({
+		Name = "Intensity",
+		Default = 50,
+		Minimum = 0,
+		Maximum = 100,
+		Callback = function() end,
+	})
+	local S2 = Main:Section({ Name = "Actions" })
+	S2:Input({
+		Name = "Nickname",
+		Placeholder = "type here",
+		Callback = function(text)
+			if text ~= "" then
+				Window:Notify({ Title = "Saved", Description = "Nickname: " .. text, Lifetime = 2 })
+			end
+		end,
+	})
+	S2:Button({
+		Name = "Say Hello",
+		Callback = function()
+			Window:Notify({ Title = "Hello", Description = "The UI is working.", Lifetime = 2.5 })
+		end,
+	})
+	local S3 = Main:Section({ Name = "About" })
+	S3:Label({ Text = "Local visual demo. Nothing here touches the game. Drag the top area to move the window, drag up and down to scroll." })
+
+	local Settings = Group:Tab({ Name = "Settings" })
+	local S4 = Settings:Section({ Name = "Look" })
+	S4:Dropdown({
+		Name = "Accent",
+		Options = { "Mint", "Sky", "Violet", "Amber", "Classic" },
+		Default = "Mint",
+		Callback = function(v)
+			Window:SetAccent(v)
+		end,
+	})
+	S4:Dropdown({
+		Name = "Window Style",
+		Options = { "Dark", "Darker", "Midnight" },
+		Default = "Dark",
+		Callback = function(v)
+			Window:SetTheme(v)
+		end,
+	})
+	S4:Slider({
+		Name = "UI Scale (%)",
+		Default = 100,
+		Minimum = 70,
+		Maximum = 130,
+		Callback = function(v)
+			Window:SetScale(v / 100)
+		end,
+	})
+	local S5 = Settings:Section({ Name = "Behavior" })
+	S5:Toggle({
+		Name = "Notifications",
+		Default = true,
+		Callback = function(v)
+			Window:Notify({
+				Title = "Notifications",
+				Description = v and "Enabled" or "Disabled",
+				Lifetime = 2,
+				Force = true,
+			})
+			Window:SetNotifications(v)
+		end,
+	})
+	S5:Toggle({
+		Name = "Performance Mode",
+		Description = "Turns animations off. Best for low-end phones.",
+		Default = false,
+		Callback = function(v)
+			Window:SetPerformanceMode(v)
+			Window:Notify({ Title = "Performance Mode", Description = v and "Animations off" or "Animations on", Lifetime = 2 })
+		end,
+	})
+	S5:Button({
+		Name = "Close UI",
+		ButtonText = "Close",
+		Callback = function()
+			Window:Unload()
+		end,
+	})
+	local S6 = Settings:Section({ Name = "Device" })
+	debugLabel = S6:Label({ Text = "" })
+
+	---------------------------------------------------------------- start
+	layout(false)
+	task.defer(function()
+		if alive then
+			layout(false)
+		end
+	end)
+	task.delay(0.4, function()
+		if alive then
+			layout(false)
+		end
+	end)
+	tween(baseScale, 0.45, { Scale = userScale })
+	tween(baseStroke, 0.45, { Transparency = 0.88 })
+	task.delay(0.5, function()
+		if alive then
+			Window:Notify({ Title = "NOVA " .. VERSION, Description = "UI loaded. Drag the top area to move.", Lifetime = 3 })
+		end
+	end)
+end
+
+local ok, err = xpcall(main, function(e)
+	warn(debug.traceback(tostring(e), 2))
+	return tostring(e)
+end)
+if not ok then
+	report("start failed", err)
+	pcall(function()
+		if type(_G.NOVA_MAC_CLEANUP) == "function" then
+			_G.NOVA_MAC_CLEANUP()
+		end
+	end)
+else
+	print("[NOVA] UI " .. VERSION .. " loaded")
+end
+
+-- END OF SCRIPT
